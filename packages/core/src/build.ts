@@ -3,7 +3,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { AgentRun } from "./agent.js";
 import { parseDuration } from "./config.js";
-import { trailers, type Context } from "./context.js";
+import { landedByForklift, trailers, type Context } from "./context.js";
 import { buildEnv } from "./exec.js";
 import { countCommits, defaultIdentity, git, identityEnv, isAncestor, workspaceDir, type Conflict } from "./git.js";
 import { writeHandoff } from "./handoff.js";
@@ -188,10 +188,7 @@ async function build(context: Context, options: BuildOptions): Promise<BuildRepo
   if (!options.fresh && blocker && state.failure && state.failure.blocker === blocker.commit.sha) {
     const recent = Date.now() - Date.parse(state.failure.at) < retryAfter;
     // The fork moving because Forklift landed the commits before the conflict is not a change by somebody.
-    const parent = (await git(cwd, ["rev-parse", "--verify", "--quiet", `${fork}^1`], { allowFailure: true })).stdout.trim();
-    const sameFork =
-      state.failure.fork === fork ||
-      (parent === state.failure.fork && (await trailers(cwd, fork)).upstream !== undefined);
+    const sameFork = state.failure.fork === fork || (await landedByForklift(cwd, fork, state.failure.fork));
     backingOff = recent && sameFork;
     if (backingOff && state.failure.fork !== fork) {
       await writeState(stateDir, { failure: { ...state.failure, fork } });

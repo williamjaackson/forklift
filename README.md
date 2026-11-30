@@ -77,9 +77,11 @@ The file is read from the branch being synced, so the rules travel with the fork
 | `forklift build --out FILE` | The first half: builds the merge and writes it to a file. |
 | `forklift publish FILE` | The second half: checks a build and pushes it or opens a pull request. |
 | `forklift check` | Checks the files on disk against `forbid` and `drop`. For the fork's own pull requests. |
-| `forklift watch` | Syncs one or more forks on a timer. `--role build` and `--role publish` run one half each. This is what the containers run. |
+| `forklift watch` | Syncs one or more forks on a timer (`--every`, 3 hours by default). `--role build` and `--role publish` run one half each. This is what the containers run. |
 
 `sync` and `publish` exit 0 when there is nothing a person must do, 2 when a merge needs review, 3 when it is blocked on a conflict, and 4 when a build was rejected for breaking a rule.
+
+`watch` does not make you wait out the timer after you have done your part. While a sync is waiting on you (a pull request to merge, a conflict to settle), it looks at the fork's branch every 5 minutes (`--check-every`) and starts the next pass as soon as you have merged or pushed.
 
 ## Running it
 

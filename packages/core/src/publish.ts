@@ -1,7 +1,7 @@
 import type { AgentRun } from "./agent.js";
 import type { BuildReport } from "./build.js";
 import { trailers, type Context } from "./context.js";
-import { git, identityEnv, isAncestor, type Conflict } from "./git.js";
+import { countCommits, git, identityEnv, isAncestor, type Conflict } from "./git.js";
 import type { PullRequest } from "./github.js";
 import { inspectMerge, resolutionDiff } from "./inspect.js";
 import type { MergedBuild } from "./merge.js";
@@ -147,11 +147,13 @@ export async function publish(
 
   let landed: { outcome: Outcome; ref: string; commit: string; commits: number; pullRequest?: PullRequest } | undefined;
   if (report.merge) {
-    const { target: to, commits, build } = report.merge;
+    const { target: to, build } = report.merge;
     if (!(await isAncestor(cwd, to, context.target))) {
       view.breaches = [`The build merged ${to.slice(0, 10)}, which is not a commit on ${upstreamName}'s ${context.upstream.branch}.`];
       return finish("rejected", `Rejected the built merge: ${view.breaches[0]}`);
     }
+    // Counted here, so the published text does not repeat the build's number.
+    const commits = await countCommits(cwd, `${fork}..${to}`);
 
     const inspection = await inspectMerge({ cwd, fork, target: to, tree: build.tree, config, rules });
     if (inspection.breaches.length > 0) {

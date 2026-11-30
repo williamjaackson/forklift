@@ -288,6 +288,11 @@ program
   .description("Keep one or more forks in sync on a timer (for a server or container)")
   .argument("[repos...]", "forks to sync: owner/repo, a git URL, or a path to a clone (default: $FORKLIFT_REPOS)")
   .option("--every <duration>", "time between passes", process.env.FORKLIFT_EVERY ?? "3h")
+  .option(
+    "--check-every <duration>",
+    "while a sync waits on a merge or a fix, how often to look for it and start early (0s: never)",
+    process.env.FORKLIFT_CHECK_EVERY ?? "5m",
+  )
   .option("--role <role>", "all (build and publish here), build, or publish", process.env.FORKLIFT_ROLE ?? "all")
   .option("--handoff <dir>", "directory a builder and a publisher share", process.env.FORKLIFT_HANDOFF)
   .option("--access <dir>", "directory where a publisher leaves read-only tokens for a builder", process.env.FORKLIFT_ACCESS)
@@ -312,6 +317,7 @@ program
     await runWatch({
       repos: list,
       everyMs: parseDuration(opts.every),
+      checkEveryMs: parseDuration(opts.checkEvery),
       once: opts.once,
       role: opts.role as Role,
       handoff: opts.handoff ? path.resolve(opts.handoff) : undefined,

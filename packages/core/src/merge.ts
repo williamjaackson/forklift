@@ -220,7 +220,7 @@ export async function buildMerge(input: BuildInput): Promise<Build> {
   // 3. Conflicts that need judgement.
   let open = await unmergedPaths(worktree, { env });
   if (open.length > 0) {
-    log(`${open.length} conflict${open.length === 1 ? "" : "s"} need judgement`);
+    log(`${open.length} ${open.length === 1 ? "conflict needs" : "conflicts need"} judgement`);
     let feedback: string | undefined;
     for (let attempt = 1; canUseAgent && open.length > 0 && attempt <= config.agent!.attempts; attempt++) {
       const before = open;
