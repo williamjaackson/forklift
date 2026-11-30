@@ -10,7 +10,7 @@ import { git } from "../src/git.js";
 import { readHandoff } from "../src/handoff.js";
 import { publish } from "../src/publish.js";
 import { runBuildOnly, runPublishOnly, runSync } from "../src/sync.js";
-import { ensureClone } from "../src/watch.js";
+import { ensureClone, runWatch, type WatchOptions } from "../src/watch.js";
 import { makeFixture, type Fixture } from "./helpers.js";
 
 let fx: Fixture;
@@ -241,6 +241,143 @@ describe("building and publishing in separate places", () => {
     const again = await runPublishOnly({ cwd: publisher, file: handoff });
     expect(again.outcome).toBe("waiting");
     expect(await fx.remoteHead()).toBe(landed);
+  });
+});
+
+describe("upstream moving on between the build and the publish", () => {
+  it("says the newer commits come next, not that something held them back", async () => {
+    fx = await makeFixture({ "app.txt": "one\n" });
+    await fx.configure("");
+    await fx.commit(fx.upstream, { "new.txt": "theirs\n" }, "upstream: add new.txt");
+    const handoff = path.join(fx.root, "handoff", "fork.bundle");
+    await runBuildOnly({ cwd: fx.fork, out: handoff });
+
+    // Upstream gets two more commits before the publisher looks.
+    await fx.commit(fx.upstream, { "later.txt": "later\n" }, "upstream: later");
+    await fx.commit(fx.upstream, { "latest.txt": "latest\n" }, "upstream: latest");
+    const result = await runPublishOnly({ cwd: fx.fork, file: handoff });
+
+    expect(result.outcome).toBe("landed");
+    expect(result.merged).toBe(1);
+    expect(await fx.read("new.txt")).toBe("theirs\n");
+    expect(await fx.read("later.txt")).toBeNull();
+    expect(result.report).toContain("Merges 1 commit from");
+    expect(result.report).toContain("2 more commits reached");
+    expect(result.report).toContain("the next sync brings them in.");
+    expect(result.report).not.toContain("could not be included");
+    expect(result.report).not.toContain("see below");
+    expect(result.report).not.toContain("What is blocking");
+  });
+});
+
+describe("watching between passes", () => {
+  /** Run `watch` in the background; `stop` ends it and waits for it to finish. */
+  const watching = (options: Omit<WatchOptions, "everyMs" | "checkEveryMs" | "log" | "signal">) => {
+    const lines: string[] = [];
+    const stop = new AbortController();
+    const done = runWatch({
+      ...options,
+      everyMs: 60 * 60_000, // the timer never comes round in a test
+      checkEveryMs: 50,
+      log: (line) => lines.push(line),
+      signal: stop.signal,
+    });
+    const until = async (seen: () => boolean, what: string): Promise<void> => {
+      for (const started = Date.now(); !seen(); ) {
+        if (Date.now() - started > 20_000) throw new Error(`Never saw ${what}. Log:\n${lines.join("\n")}`);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    };
+    const count = (text: string): number => lines.filter((line) => line.includes(text)).length;
+    return { lines, until, count, stop: async () => (stop.abort(), await done) };
+  };
+
+  /** What a person does on GitHub: merge the proposal into the fork's branch with a merge commit. */
+  const mergeProposal = async (): Promise<void> => {
+    const dev = path.join(fx.root, "dev");
+    await git(fx.root, ["clone", "--quiet", fx.origin, dev]);
+    await git(dev, ["merge", "--quiet", "--no-ff", "-m", "Merge pull request #1", "origin/forklift/sync"]);
+    await git(dev, ["push", "--quiet", "origin", "main"]);
+  };
+
+  it("starts the next sync as soon as its pull request is merged", async () => {
+    fx = await makeFixture({ "app.txt": "one\n" });
+    await fx.configure("");
+    await fx.commit(fx.upstream, { "first.txt": "1\n" }, "upstream: first");
+    const watch = watching({ repos: [fx.fork], sync: { pullRequest: true } });
+    try {
+      await watch.until(() => watch.count("proposed:") === 1, "the first proposal");
+      const proposed = await fx.remoteHead("forklift/sync");
+
+      // Upstream moves on, and nothing happens: the proposal is still waiting.
+      await fx.commit(fx.upstream, { "second.txt": "2\n" }, "upstream: second");
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(watch.count("proposed:")).toBe(1);
+      expect(await fx.remoteHead("forklift/sync")).toBe(proposed);
+
+      await mergeProposal();
+      await watch.until(() => watch.count("proposed:") === 2, "a second proposal after the merge");
+      expect(watch.count("the fork's branch has moved")).toBe(1);
+      expect(await fx.read("first.txt")).toBe("1\n");
+      expect(await fx.read("second.txt", "forklift/sync")).toBe("2\n");
+    } finally {
+      await watch.stop();
+    }
+  });
+
+  it("a builder starts again when its proposal is merged, not when Forklift lands its build", async () => {
+    fx = await makeFixture({ "app.txt": "one\n" });
+    await fx.configure("");
+    await fx.commit(fx.upstream, { "first.txt": "1\n" }, "upstream: first");
+    const handoff = path.join(fx.root, "handoff");
+    const builder = path.join(fx.root, "builder");
+    const publisher = path.join(fx.root, "publisher");
+    await git(fx.root, ["clone", "--quiet", fx.origin, builder]);
+    await git(fx.root, ["clone", "--quiet", "--bare", fx.origin, publisher]);
+
+    const watch = watching({ repos: [builder], role: "build", handoff });
+    try {
+      await watch.until(() => watch.count("built a merge of 1 upstream commit") === 1, "the first build");
+      const [name] = await fs.readdir(handoff);
+
+      // The publisher lands it. The fork's branch moves, but nobody moved it,
+      // so the newer upstream commit waits for the timer like any other.
+      await fx.commit(fx.upstream, { "second.txt": "2\n" }, "upstream: second");
+      const result = await runPublishOnly({ cwd: publisher, file: path.join(handoff, name!) });
+      expect(result.outcome).toBe("landed");
+      expect(await fx.read("first.txt")).toBe("1\n");
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(watch.count("built a merge")).toBe(1);
+      expect(watch.count("the fork's branch has moved")).toBe(0);
+    } finally {
+      await watch.stop();
+    }
+  });
+
+  it("a builder starts again when the pull request made from its build is merged", async () => {
+    fx = await makeFixture({ "app.txt": "one\n" });
+    await fx.configure("");
+    await fx.commit(fx.upstream, { "first.txt": "1\n" }, "upstream: first");
+    const handoff = path.join(fx.root, "handoff");
+    const builder = path.join(fx.root, "builder");
+    const publisher = path.join(fx.root, "publisher");
+    await git(fx.root, ["clone", "--quiet", fx.origin, builder]);
+    await git(fx.root, ["clone", "--quiet", "--bare", fx.origin, publisher]);
+
+    const watch = watching({ repos: [builder], role: "build", handoff });
+    try {
+      await watch.until(() => watch.count("built a merge of 1 upstream commit") === 1, "the first build");
+      const [name] = await fs.readdir(handoff);
+      const result = await runPublishOnly({ cwd: publisher, file: path.join(handoff, name!), pullRequest: true });
+      expect(result.outcome).toBe("proposed");
+
+      await fx.commit(fx.upstream, { "second.txt": "2\n" }, "upstream: second");
+      await mergeProposal();
+      await watch.until(() => watch.count("built a merge of 1 upstream commit") === 2, "a second build after the merge");
+      expect(watch.count("the fork's branch has moved")).toBe(1);
+    } finally {
+      await watch.stop();
+    }
   });
 });
 

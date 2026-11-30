@@ -69,8 +69,8 @@ export interface Context {
   github: () => Promise<GitHub | null>;
 }
 
-export async function loadContext(options: ContextOptions): Promise<Context> {
-  await assertGitVersion(options.cwd);
+/** The fork's branch, fetched from its remote: the first thing every pass needs. */
+async function openFork(options: ContextOptions) {
   const repo = await openRepo(options.cwd);
   const cwd = repo.root;
 
@@ -95,6 +95,21 @@ export async function loadContext(options: ContextOptions): Promise<Context> {
   const fork = forkUrl
     ? await fetch(remote, branch, `refs/remotes/${remote}/${branch}`)
     : await revParse(cwd, `refs/heads/${branch}`);
+
+  return { repo, cwd, branch, remote, forkUrl, forkSlug, credentials, remoteGit, fetch, fork };
+}
+
+/**
+ * The commit the fork's branch is on right now, according to its remote.
+ * One fetch of one branch: cheap enough to ask every few minutes.
+ */
+export async function forkTip(options: ContextOptions): Promise<string> {
+  return (await openFork(options)).fork;
+}
+
+export async function loadContext(options: ContextOptions): Promise<Context> {
+  await assertGitVersion(options.cwd);
+  const { repo, cwd, branch, remote, forkUrl, forkSlug, credentials, remoteGit, fetch, fork } = await openFork(options);
 
   // The rules are read from the branch being synced, so they travel with the
   // fork and a hosted copy needs no configuration of its own.
@@ -156,6 +171,15 @@ export async function loadContext(options: ContextOptions): Promise<Context> {
     remoteGit,
     proposal,
   };
+}
+
+/**
+ * True when `commit` is a merge Forklift published straight onto `previous`.
+ * The fork's branch moved, but nobody moved it: Forklift did.
+ */
+export async function landedByForklift(cwd: string, commit: string, previous: string): Promise<boolean> {
+  const parent = (await git(cwd, ["rev-parse", "--verify", "--quiet", `${commit}^1`], { allowFailure: true })).stdout.trim();
+  return parent === previous && (await trailers(cwd, commit)).upstream !== undefined;
 }
 
 /** The Forklift trailers of a commit: present only on merges Forklift published. */

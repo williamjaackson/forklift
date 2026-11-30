@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { credentialArgs, credentialEnv, issueReadAccess, resolveCredentials } from "./auth.js";
 import { githubSlug, safeName, upstreamUrl } from "./config.js";
+import { forkTip, landedByForklift } from "./context.js";
 import { git } from "./git.js";
 import { runBuildOnly, runPublishOnly, runSync, type SyncOptions } from "./sync.js";
 
@@ -20,6 +21,13 @@ export interface WatchOptions {
   repos: string[];
   /** Time between passes, in milliseconds. */
   everyMs: number;
+  /**
+   * While a sync is waiting on somebody (a pull request to merge, a conflict to
+   * settle), how often to look at the fork's branch between passes. When
+   * somebody has moved it, the next pass starts at once. Default: 5 minutes;
+   * 0 turns this off.
+   */
+  checkEveryMs?: number;
   /** Run one pass and return. */
   once?: boolean;
   role?: Role;
@@ -85,12 +93,28 @@ export async function ensureClone(spec: string, home: string, log: (line: string
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve();
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener("abort", () => {
+    // Whichever comes first, the other is taken down: nothing is left on the signal.
+    const done = (): void => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
       resolve();
-    }, { once: true });
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
   });
+}
+
+/** A sync that cannot go further until the fork's branch moves. */
+export interface Awaiting {
+  /** The clone to look in. */
+  cwd: string;
+  /** The fork's commit the pass worked from. */
+  head: string;
+  /**
+   * Waiting only to see what becomes of a build handed to a publisher. Over
+   * once Forklift lands it; if it becomes a pull request, the wait goes on.
+   */
+  handedOver: boolean;
 }
 
 export interface PassResult {
@@ -98,7 +122,12 @@ export interface PassResult {
   /** What happened, in one line. */
   summary?: string;
   error?: string;
+  /** Set when a change to the fork's branch is what this sync is waiting for. */
+  awaiting?: Awaiting;
 }
+
+/** Outcomes of a whole sync that leave it waiting on a person. */
+const WAITING_ON_SOMEBODY = new Set(["proposed", "needs-review", "pending", "blocked", "waiting"]);
 
 /** Go through every repository once. One failing repository does not stop the others. */
 export async function runPass(options: WatchOptions): Promise<PassResult[]> {
@@ -120,6 +149,7 @@ export async function runPass(options: WatchOptions): Promise<PassResult[]> {
       const cwd = await ensureClone(repo, home, tag);
       const file = options.handoff ? path.join(options.handoff, `${safeName(repo)}.bundle`) : "";
       let summary: string;
+      let awaiting: Awaiting | undefined;
       if (role === "build") {
         const report = await runBuildOnly({ cwd, out: file, noAgent: options.sync?.noAgent, log: tag });
         summary = report.skipped
@@ -127,6 +157,11 @@ export async function runPass(options: WatchOptions): Promise<PassResult[]> {
           : report.merge
             ? `built a merge of ${report.merge.commits} upstream commit${report.merge.commits === 1 ? "" : "s"}${report.openConflicts ? ", then blocked on a conflict" : ""}`
             : "blocked on a conflict; nothing could be merged";
+        // Everything but "up to date" ends with the fork's branch about to
+        // move: a publisher landing the build, or a person merging or fixing.
+        if (report.skipped?.outcome !== "up-to-date") {
+          awaiting = { cwd, head: report.fork, handedOver: !report.skipped && !report.openConflicts };
+        }
       } else if (role === "publish") {
         const ready = await fs.stat(file).then(() => true, () => false);
         if (!ready) {
@@ -138,9 +173,10 @@ export async function runPass(options: WatchOptions): Promise<PassResult[]> {
       } else {
         const result = await runSync({ cwd, ...options.sync, log: tag });
         summary = `${result.outcome}: ${result.summary}`;
+        if (WAITING_ON_SOMEBODY.has(result.outcome)) awaiting = { cwd, head: result.fork, handedOver: false };
       }
       tag(summary);
-      results.push({ repo, summary });
+      results.push({ repo, summary, awaiting });
     } catch (err) {
       const error = (err as Error).message;
       tag(`failed: ${error}`);
@@ -148,6 +184,56 @@ export async function runPass(options: WatchOptions): Promise<PassResult[]> {
     }
   }
   return results;
+}
+
+const minutes = (ms: number): number => Math.max(1, Math.round(ms / 60_000));
+
+/**
+ * Wait for the next pass. Meanwhile, look now and then at the forks whose sync
+ * is waiting on somebody, and give any that somebody has moved a pass of its
+ * own straight away: a merged pull request should not sit until the timer.
+ */
+async function idle(options: WatchOptions, results: PassResult[], wait: number): Promise<void> {
+  const log = options.log ?? (() => {});
+  const checkMs = options.checkEveryMs ?? 5 * 60_000;
+  const awaiting = new Map<string, Awaiting>();
+  for (const result of results) if (result.awaiting) awaiting.set(result.repo, result.awaiting);
+
+  const deadline = Date.now() + wait;
+  for (;;) {
+    const left = deadline - Date.now();
+    if (left <= 0 || options.signal?.aborted) return;
+    const checking = checkMs > 0 && awaiting.size > 0;
+    await sleep(checking ? Math.min(left, checkMs) : left, options.signal);
+    if (!checking || options.signal?.aborted || Date.now() >= deadline) return;
+
+    const moved: string[] = [];
+    for (const [repo, state] of awaiting) {
+      try {
+        const head = await forkTip({ cwd: state.cwd });
+        if (head === state.head) continue;
+        if (await landedByForklift(state.cwd, head, state.head)) {
+          // Forklift's own merge arriving is not somebody changing the fork.
+          if (state.handedOver) awaiting.delete(repo);
+          else state.head = head;
+          continue;
+        }
+        moved.push(repo);
+      } catch {
+        // The network, or a token not issued yet. The next look, or the next pass, will tell.
+      }
+    }
+    if (moved.length === 0) continue;
+
+    for (const repo of moved) log(`[${repo}] the fork's branch has moved; not waiting for the next pass`);
+    for (const result of await runPass({ ...options, repos: moved })) {
+      // A pass that failed says nothing new: keep looking, and try again at the next look.
+      if (result.error) continue;
+      if (result.awaiting) awaiting.set(result.repo, result.awaiting);
+      else awaiting.delete(result.repo);
+    }
+    if (deadline - Date.now() > 0) log(`next pass in ${minutes(deadline - Date.now())} min`);
+  }
 }
 
 /** Keep going until stopped. */
@@ -162,8 +248,8 @@ export async function runWatch(options: WatchOptions): Promise<void> {
     // After a failure (the network, a token not issued yet) come back soon
     // instead of sitting out the whole interval.
     const wait = results.some((r) => r.error) ? Math.min(options.everyMs, 5 * 60_000) : options.everyMs;
-    log(`next pass in ${Math.max(1, Math.round(wait / 60_000))} min`);
-    await sleep(wait, options.signal);
+    log(`next pass in ${minutes(wait)} min`);
+    await idle(options, results, wait);
     if (options.signal?.aborted) return;
   }
 }

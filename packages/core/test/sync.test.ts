@@ -308,6 +308,8 @@ describe("conflicts that need judgement", () => {
     expect(await fx.read("greeting.txt")).toBe("hello from the fork\n");
     expect(await fx.read("later.txt")).toBeNull();
     expect(result.report).toContain("upstream: reword greeting");
+    expect(result.report).toContain("2 newer commits could not be included; see below.");
+    expect(result.report).toContain("### What is blocking");
 
     // The same conflict is not attempted again on every tick…
     expect((await sync()).outcome).toBe("waiting");

@@ -126,9 +126,18 @@ export function renderReport(view: ReportView): string {
     const range = view.upstreamSlug
       ? `[\`${sha(base)}...${sha(target)}\`](https://github.com/${view.upstreamSlug}/compare/${base}...${target})`
       : `\`${sha(base)}..${sha(target)}\``;
+    // Upstream commits this merge leaves out: held back by a conflict (the
+    // section on what is blocking explains it), or simply newer than the build.
+    const left = view.behind - commits;
+    const held = view.blocker !== undefined || (view.openConflicts?.length ?? 0) > 0;
+    const rest =
+      left <= 0
+        ? ""
+        : held
+          ? ` ${plural(left, "newer commit")} could not be included; see below.`
+          : ` ${plural(left, "more commit")} reached \`${view.upstreamName}\` after this was built; the next sync brings ${left === 1 ? "it" : "them"} in.`;
     out.push(
-      `Merges ${plural(commits, "commit")} from \`${view.upstreamName}\` (\`${view.upstreamBranch}\`, ${range}) into \`${view.branch}\`.` +
-        (commits < view.behind ? ` ${plural(view.behind - commits, "newer commit")} could not be included; see below.` : ""),
+      `Merges ${plural(commits, "commit")} from \`${view.upstreamName}\` (\`${view.upstreamBranch}\`, ${range}) into \`${view.branch}\`.${rest}`,
       "",
     );
 
