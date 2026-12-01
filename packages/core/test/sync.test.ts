@@ -170,6 +170,27 @@ describe("rules", () => {
     expect(result.build?.regenerated).toEqual([{ command: expect.stringContaining("printf"), ok: true }]);
   });
 
+  it("regenerate: rebuilds the file on every run, never replaying an earlier run's copy", async () => {
+    // What the command writes depends on more than the conflict: here, on other.txt.
+    fx = await makeFixture({ "deps.txt": "a\n", "deps.lock": "lock(a)\n", "other.txt": "x\n" });
+    await fx.configure(
+      `regenerate:\n  deps.lock: 'printf "lock(%s)\\n" "$(cat deps.txt other.txt | tr "\\n" ",")" > deps.lock'\n`,
+    );
+    await fx.forkCommit({ "deps.txt": "a\nfork\n", "deps.lock": "lock(a,fork)\n" }, "fork: add dep");
+    await fx.commit(fx.upstream, { "deps.txt": "up\na\n", "deps.lock": "lock(up,a)\n" }, "upstream: add dep");
+    expect((await sync()).outcome).toBe("proposed");
+    expect(await fx.read("deps.lock", "forklift/sync")).toBe("lock(up,a,fork,x,)\n");
+
+    // The same conflict again, in a tree that has changed around it.
+    await fx.commit(fx.upstream, { "other.txt": "y\n" }, "upstream: change what the lock is made from");
+    const result = await sync({ retry: true });
+
+    expect(result.outcome).toBe("proposed");
+    expect(result.build?.regenerated).toEqual([{ command: expect.stringContaining("printf"), ok: true }]);
+    expect(result.build?.replayed).toEqual([]);
+    expect(await fx.read("deps.lock", "forklift/sync")).toBe("lock(up,a,fork,y,)\n");
+  });
+
   it("forbid + replace: rewrites text upstream brings in, and only that", async () => {
     fx = await makeFixture({ "ui/title.txt": "Welcome to T3 Code\n", "docs/about.txt": "T3 Code docs\n" });
     await fx.configure("forbid:\n  - pattern: 'T3 Code'\n    in: ui/**\n    replace: Bonfire\n");
