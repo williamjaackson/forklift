@@ -128,10 +128,12 @@ export async function buildMerge(input: BuildInput): Promise<Build> {
   // Kept inside the workspace's .git: out of the merge, and not a path into the main repository.
   const promptDir = path.join(worktree, ".git", "forklift");
 
+  // A replayed resolution is written to the file and left unmerged in the index
+  // (no `rerere.autoupdate`), so the rules below still see the conflict.
   const merge = await wgit(
     [
       "-c", "rerere.enabled=true",
-      "-c", "rerere.autoupdate=true",
+      "-c", "rerere.autoupdate=false",
       "-c", "merge.conflictStyle=zdiff3",
       "-c", `merge.renameLimit=${RENAME_LIMIT}`,
       "merge", "--no-ff", "--no-commit", "--no-verify", target,
@@ -142,18 +144,26 @@ export async function buildMerge(input: BuildInput): Promise<Build> {
   if (merging.code !== 0) {
     throw new Error(`git merge could not start: ${(merge.stderr || merge.stdout).trim()}`);
   }
-  const replayed = [...`${merge.stdout}\n${merge.stderr}`.matchAll(
-    /^(?:Resolved|Staged) '(.+)' using previous resolution\.$/gm,
-  )].map((m) => m[1]!);
+  const resolvedBefore = new Set(
+    [...`${merge.stdout}\n${merge.stderr}`.matchAll(
+      /^(?:Resolved|Staged) '(.+)' using previous resolution\.$/gm,
+    )].map((m) => m[1]!),
+  );
 
-  // 1. Conflicts a rule settles.
+  // 1. Conflicts a rule settles. A rule outranks a resolution replayed from an
+  //    earlier run: what a command regenerates depends on the whole tree, not
+  //    on the conflict alone, so an earlier run's copy of it can be stale.
   const regenerate = new Set<string>();
   const remove: string[] = [];
   const takeFork: string[] = [];
   const takeUpstream: string[] = [];
+  const replayed: string[] = [];
   for (const conflict of await unmergedPaths(worktree, { env })) {
     const rule = rules.ruleFor(conflict.path);
-    if (!rule) continue;
+    if (!rule) {
+      if (resolvedBefore.has(conflict.path)) replayed.push(conflict.path);
+      continue;
+    }
     settled.push({ path: conflict.path, kind: conflict.kind, by: rule });
     const inFork = conflict.stages.includes(2);
     const inUpstream = conflict.stages.includes(3);
@@ -168,7 +178,7 @@ export async function buildMerge(input: BuildInput): Promise<Build> {
   await withPaths(["rm", "--quiet", "--force", "--ignore-unmatch"], remove);
   await withPaths(["checkout", "--ours"], takeFork);
   await withPaths(["checkout", "--theirs"], takeUpstream);
-  await withPaths(["add"], [...takeFork, ...takeUpstream]);
+  await withPaths(["add"], [...takeFork, ...takeUpstream, ...replayed]);
 
   /** Staged paths that differ from `from`, by kind of change (git's A, M, D, T). */
   const changedSince = async (from: string, kinds: string): Promise<string[]> =>
