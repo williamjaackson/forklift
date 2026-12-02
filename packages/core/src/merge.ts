@@ -267,9 +267,12 @@ export async function buildMerge(input: BuildInput): Promise<Build> {
   const commandTimeout = parseDuration(config.verify_timeout);
   let tree = await stage();
 
-  // 4. Files that are rebuilt, not merged.
+  // 4. Files that are rebuilt, not merged, in the order forklift.yaml lists
+  //    them: a command may need what an earlier one rebuilt, as an install
+  //    needs the lockfile.
   const regenerated: MergedBuild["regenerated"] = [];
-  for (const command of regenerate) {
+  for (const command of new Set(Object.values(config.regenerate))) {
+    if (!regenerate.has(command)) continue;
     log(`regenerate: ${command}`);
     const result = await sh(command, { cwd: worktree, env, timeoutMs: commandTimeout });
     await restore(tree, (file) => rules.regenerate(file) === command);
