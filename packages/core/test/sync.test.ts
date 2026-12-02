@@ -191,6 +191,38 @@ describe("rules", () => {
     expect(await fx.read("deps.lock", "forklift/sync")).toBe("lock(up,a,fork,y,)\n");
   });
 
+  it("regenerate: runs the commands in the order forklift.yaml lists them", async () => {
+    // catalog.txt is made from deps.lock, and sorts before it among the conflicts.
+    fx = await makeFixture({ "deps.txt": "a\n", "deps.lock": "lock(a)\n", "catalog.txt": "from lock(a)\n" });
+    await fx.configure(
+      [
+        "regenerate:",
+        `  deps.lock: 'printf "lock(%s)\\n" "$(tr "\\n" "," < deps.txt)" > deps.lock'`,
+        `  catalog.txt: 'printf "from %s\\n" "$(cat deps.lock)" > catalog.txt'`,
+        "",
+      ].join("\n"),
+    );
+    await fx.forkCommit(
+      { "deps.txt": "a\nfork\n", "deps.lock": "lock(a,fork)\n", "catalog.txt": "from lock(a,fork)\n" },
+      "fork: add dep",
+    );
+    await fx.commit(
+      fx.upstream,
+      { "deps.txt": "up\na\n", "deps.lock": "lock(up,a)\n", "catalog.txt": "from lock(up,a)\n" },
+      "upstream: add dep",
+    );
+
+    const result = await sync();
+
+    expect(result.outcome).toBe("proposed");
+    expect(result.build?.regenerated.map((r) => r.command)).toEqual([
+      expect.stringContaining("> deps.lock"),
+      expect.stringContaining("> catalog.txt"),
+    ]);
+    expect(await fx.read("deps.lock", "forklift/sync")).toBe("lock(up,a,fork,)\n");
+    expect(await fx.read("catalog.txt", "forklift/sync")).toBe("from lock(up,a,fork,)\n");
+  });
+
   it("forbid + replace: rewrites text upstream brings in, and only that", async () => {
     fx = await makeFixture({ "ui/title.txt": "Welcome to T3 Code\n", "docs/about.txt": "T3 Code docs\n" });
     await fx.configure("forbid:\n  - pattern: 'T3 Code'\n    in: ui/**\n    replace: Bonfire\n");

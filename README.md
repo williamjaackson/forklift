@@ -53,7 +53,7 @@ drop:                       # must not exist in this fork
   - .github/workflows/**
 ours:                       # this fork's version always wins
   - README.md
-regenerate:                 # rebuilt, not merged
+regenerate:                 # rebuilt, not merged, in this order
   pnpm-lock.yaml: pnpm install --lockfile-only
 forbid:                     # text upstream must not bring in
   - { pattern: 'T3 Code', in: 'apps/**', replace: Bonfire }
